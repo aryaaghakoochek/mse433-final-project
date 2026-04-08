@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MSE 433 Final Project Report - Arya Aghakoochek</title>
+  <style>
+:root {
+  --ink: #1f2937;
+  --muted: #5b6472;
+  --line: #d9dee7;
+  --accent: #0f766e;
+  --paper: #ffffff;
+  --bg: #f5f7fb;
+}
+@page {
+  size: letter;
+  margin: 0.72in;
+}
+body {
+  margin: 0;
+  font-family: Georgia, "Times New Roman", serif;
+  color: var(--ink);
+  background: var(--bg);
+  line-height: 1.5;
+}
+.page {
+  max-width: 8in;
+  margin: 0 auto;
+  background: var(--paper);
+  padding: 0.28in 0.42in 0.5in;
+  box-sizing: border-box;
+}
+h1, h2, h3, h4 {
+  line-height: 1.22;
+  margin: 0.25rem 0 0.2rem;
+}
+h1 {
+  font-size: 20pt;
+  letter-spacing: -0.02em;
+}
+h2 {
+  font-size: 15pt;
+  margin-top: 1rem;
+  padding-top: 0.18rem;
+  border-top: 1px solid var(--line);
+}
+h3 {
+  font-size: 12pt;
+  margin-top: 0.7rem;
+}
+p, li { font-size: 10.5pt; }
+p { margin: 0.16rem 0 0.38rem; }
+ul, ol { margin: 0.12rem 0 0.38rem; padding-left: 1.22rem; }
+li { margin: 0.08rem 0; }
+code {
+  font-family: "Courier New", monospace;
+  font-size: 9.25pt;
+  background: #f2f5f9;
+  padding: 0.02rem 0.18rem;
+  border-radius: 3px;
+}
+pre {
+  background: #f7fafc;
+  border: 1px solid var(--line);
+  padding: 0.12in 0.14in;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  font-size: 9.2pt;
+  line-height: 1.35;
+}
+pre code { background: transparent; padding: 0; }
+strong { color: #111827; }
+hr { border: 0; border-top: 1px solid var(--line); margin: 0.22in 0; }
+table { width: 100%; border-collapse: collapse; margin: 0.16in 0 0.18in; font-size: 9.8pt; }
+th, td { border: 1px solid var(--line); padding: 0.08in; vertical-align: top; }
+th { background: #f4f7fb; text-align: left; }
+blockquote { margin: 0.15in 0; padding: 0.02in 0.16in; border-left: 3px solid var(--accent); background: #f3fbf9; }
+</style>
+</head>
+<body>
+  <div class="page">
+<h1>University of Waterloo</h1>
+<h1>Department of Management Sciences and Engineering</h1>
+<h1>MSE 433: Analytics and Decision Systems</h1>
+<h2>Final Project: Bike Share Rebalancing Decision Support System</h2>
+<p><strong>Arya Aghakoochek</strong><br />
+<strong>Student Number:</strong> 20931826<br />
+<strong>Course:</strong> MSE 433</p>
+<h2>Executive Summary</h2>
+<p>Bike-share systems are difficult to rebalance because the network changes continuously, demand varies by time and place, and operational decisions must be made before service failures become visible to riders. A planner who acts too late sees bike-short stations, blocked return stations, and unnecessary truck movement. A planner who acts too aggressively creates churn and may strip bikes from stations that will soon need them. The goal of this project is therefore to build a decision support system (DSS) that can observe the live Citi Bike network, forecast near-term demand, identify feasible donor-target corridors, and recommend whether operations should monitor conditions, execute a single move, or perform a coordinated multi-move plan.</p>
+<p>The system developed in this project combines live Citi Bike GBFS data, weather context from the National Weather Service, optional traffic events from 511NY, a LightGBM-based demand forecasting layer, a Neo4j context graph, a mixed-integer linear programming (MILP) optimization model, and a local Qwen/Ollama explanation layer. The architecture is intentionally layered so that the large language model does not directly choose the final rebalance move. Instead, the LLM is used in two narrow roles: first, to parse natural-language operator requests into structured intent when the prompt path is used; and second, to explain the already selected plan in readable language. The actual recommendation is produced by the deterministic middle of the system: live context construction, forecasting, graph retrieval, scoring, and optimization.</p>
+<p>The final artifact is a graph-centered mobility DSS with two entry paths. The first is a prompt-driven decision path for full one-off recommendations and Neo4j trace capture. The second is the Recommended Moves live feed, which behaves like an always-on hourly network scan and surfaces the highest-value current plan along with a shortlist of worthwhile alternatives and a Qwen-generated "Mr. Know It All" explanation. This makes the system useful both as an analytical prototype and as a demonstration of how forecasting, optimization, graph modeling, and human-facing AI explanation can be combined in a practical operations setting.</p>
+<h2>1. Problem Statement</h2>
+<h3>1.1 Problem Definition</h3>
+<p>Citi Bike operations face a dynamic allocation problem: bikes must be repositioned across the network so that future rider demand can be served without overusing donor stations or wasting truck effort. In practice, stations can fail in two opposite ways:</p>
+<ul>
+<li><strong>Bike shortage:</strong> riders arrive to a station with too few available bikes.</li>
+<li><strong>Dock shortage:</strong> riders arrive to return a bike but find too few open docks.</li>
+</ul>
+<p>These failures are local, time-sensitive, and costly from a service perspective. A network can look healthy overall while still failing at the station level. The real operational question is therefore not simply "which station has the fewest bikes?" but rather:</p>
+<ul>
+<li>which target stations are likely to become service risks soon</li>
+<li>which source stations can safely donate bikes</li>
+<li>how much should be moved</li>
+<li>whether the system justifies no move, one move, or a coordinated plan</li>
+</ul>
+<p>The challenge is amplified by three factors. First, demand is highly time-dependent. Midtown and Lower Manhattan do not behave the same way at 8 AM, 1 PM, or midnight. Second, current live state alone is not sufficient; a station that looks healthy right now may become problematic over the next hour. Third, execution has costs. A theoretically helpful move may be dominated by travel distance, traffic delay, overlap with another move, or the fact that the donor station will itself need bikes soon.</p>
+<p>This project addresses that problem by developing a short-horizon, graph-centered decision support system that converts live operational context into explainable move recommendations.</p>
+<h3>1.2 Objective</h3>
+<p>The operational objective is to reduce near-term service failures while avoiding unnecessary rebalance effort. At the system level, this can be summarized as:</p>
+<p><strong>Objective:</strong> maximize useful shortage relief and service protection over the active forecast window while minimizing execution cost, overlap, and unnecessary plan complexity.</p>
+<p>Because this is a live decision-support project rather than a closed offline optimization benchmark, the objective is implemented through a portfolio score and MILP model rather than a single pure business metric.</p>
+<h3>1.3 Key Performance Indicators</h3>
+<p>The system is designed around the following KPIs:</p>
+<ul>
+<li><strong>Projected bike shortage:</strong> how many bikes a target station is expected to need over the active forecast horizon.</li>
+<li><strong>Projected dock shortage:</strong> how many docks a station is expected to lack over the same horizon.</li>
+<li><strong>Source protection:</strong> whether a donor remains above a protected reserve after donating bikes.</li>
+<li><strong>Travel distance and travel time:</strong> practicality of executing the move.</li>
+<li><strong>Traffic delay:</strong> additional corridor friction due to 511NY events.</li>
+<li><strong>Selected plan size:</strong> whether the optimizer chooses monitor, one move, or multiple moves.</li>
+<li><strong>Objective value / marginal next move value:</strong> whether extra steps still create meaningful operational benefit.</li>
+</ul>
+<p>These KPIs are visible to the backend, and several of them are surfaced in the UI and Neo4j trace.</p>
+<h3>1.4 Constraints and Operating Assumptions</h3>
+<p>The current system makes the following operating assumptions:</p>
+<ul>
+<li>The decision horizon is short-term and time-aware rather than full-day dispatch planning.</li>
+<li>Live station information comes from Citi Bike GBFS and is treated as the current ground truth snapshot.</li>
+<li>The forecasting model is zone-based with station adjustment, not a separate station-native model per station.</li>
+<li>Traffic is modeled as event-based corridor friction, not exact road routing.</li>
+<li>The optimizer chooses a compact move portfolio, not a full vehicle routing schedule.</li>
+<li>Vehicle or move-size constraints are only enforced when they are explicitly supplied in a prompt or scenario constraint.</li>
+<li>The plan-size ceiling is operational, but the number of selected steps is not forced unless the user explicitly asks for one move.</li>
+</ul>
+<p>These assumptions keep the project realistic enough for operational reasoning while remaining implementable within the course scope.</p>
+<h2>2. Methodology</h2>
+<p>The project uses a multi-stage workflow that combines live ingestion, forecasting, graph modeling, optimization, and explanation. This section describes how those components work and how they interact.</p>
+<h3>2.1 System Architecture</h3>
+<p>The application has two entry paths that share one common planning core.</p>
+<p><strong>A. Prompt-driven path (<code>POST /decide</code>)</strong></p>
+<p>This path is used when an operator asks a question such as:</p>
+<p><code>"Look over the system and tell me where we should focus right now."</code></p>
+<p>The prompt path executes:</p>
+<p><code>Prompt -&gt; Intent parsing -&gt; Live context -&gt; Forecasting -&gt; Neo4j sync -&gt; Graph candidate query -&gt; Scoring -&gt; MILP optimization -&gt; Explanation -&gt; Trace persistence</code></p>
+<p>This route is the most useful for report-style inspection because it produces a full decision object and a complete Neo4j trace.</p>
+<p><strong>B. Recommended Moves feed (<code>GET /recommended-moves</code>)</strong></p>
+<p>This path does not require a prompt. It behaves like an hourly network scan:</p>
+<p><code>Timer refresh -&gt; Live context -&gt; Forecasting -&gt; Neo4j sync/query -&gt; Scoring -&gt; MILP optimization -&gt; Feed explanation</code></p>
+<p>This route powers the operator-facing Recommended Moves tab.</p>
+<p>The two paths differ in how they begin and how much they persist, but they share the same planning core. That shared core is the key architectural idea of the project.</p>
+<h3>2.2 Live Data Collection and Feature Construction</h3>
+<p>The system builds its live operating state from four data inputs:</p>
+<ol>
+<li><strong>Citi Bike GBFS</strong><br />
+   - <code>station_information.json</code><br />
+   - <code>station_status.json</code></li>
+<li><strong>National Weather Service</strong></li>
+<li><strong>511NY traffic events</strong> when a developer key is configured</li>
+<li><strong>New York local time context</strong></li>
+</ol>
+<p>For each station, the backend computes:</p>
+<ul>
+<li><code>bike_fill_ratio = bikes / capacity</code></li>
+<li><code>dock_fill_ratio = docks / capacity</code></li>
+<li><code>bike_deficit = max(round(0.35 * capacity) - bikes, 0)</code></li>
+<li><code>bike_surplus = max(bikes - round(0.55 * capacity), 0)</code></li>
+<li><code>dock_deficit = max(round(0.30 * capacity) - docks, 0)</code></li>
+</ul>
+<p>These derived variables turn raw feed data into operational signals. A station with low raw bike count is not necessarily problematic if its capacity is also low. Conversely, a large-capacity station with many empty docks may still be under bike pressure. Using ratios and threshold-derived deficits makes the state representation more operationally meaningful.</p>
+<p>The backend also infers a coarse operating zone from latitude, longitude, and station name. The main zones used by the forecasting and dashboard layers are:</p>
+<ul>
+<li>Lower Manhattan</li>
+<li>Midtown / Manhattan Core</li>
+<li>Brooklyn Core</li>
+<li>Queens / LIC</li>
+<li>Upper Manhattan / Bronx</li>
+</ul>
+<p>Weather is translated into a disruption level, and traffic events are converted into corridor delay and impact estimates. The live state therefore becomes more than a raw station table; it becomes a structured mobility context.</p>
+<h3>2.3 Demand Forecasting</h3>
+<p>The forecasting layer is implemented in <code>services/demand_model.py</code> and uses a LightGBM regressor pair.</p>
+<p>Let:</p>
+<ul>
+<li><code>z</code> denote an operating zone</li>
+<li><code>t</code> denote the current New York local time bucket</li>
+<li><code>phi(z, t)</code> denote the feature vector for zone and time context</li>
+</ul>
+<p>The model learns two functions:</p>
+<ul>
+<li><code>P_z(t) = f_pickup(phi(z, t))</code></li>
+<li><code>R_z(t) = f_return(phi(z, t))</code></li>
+</ul>
+<p>where:</p>
+<ul>
+<li><code>P_z(t)</code> is the predicted pickup pressure in zone <code>z</code></li>
+<li><code>R_z(t)</code> is the predicted return pressure in zone <code>z</code></li>
+</ul>
+<p>The feature vector includes:</p>
+<ul>
+<li>zone identity</li>
+<li>hour of day</li>
+<li>weekday index</li>
+<li>weekend indicator</li>
+<li>morning/evening/midday/late-evening/overnight flags</li>
+<li>cyclical hour features (<code>hour_sin</code>, <code>hour_cos</code>)</li>
+</ul>
+<p>The trained model bundle is stored in <code>models/citibike_demand_lgbm.joblib</code>.</p>
+<h4>2.3.1 Zone model plus station adjustment</h4>
+<p>The forecasting model is trained at the zone level rather than fully at the station level. This is a deliberate design decision. A pure station-native model would require a larger and more carefully engineered training pipeline, while the zone-level model already captures strong temporal structure and can still support station-level decisions when paired with an adjustment layer.</p>
+<p>If station <code>i</code> belongs to zone <code>z(i)</code>, the system computes a station adjustment factor <code>a_i</code> based on:</p>
+<ul>
+<li>station capacity relative to zone-average capacity</li>
+<li>reliability score</li>
+<li>live service-state stress</li>
+</ul>
+<p>Using the implemented code structure, expected near-term pickups and returns are approximated as:</p>
+<ul>
+<li><code>E[pickups_i] = cap_i * P_{z(i)}(t) * 0.12 * a_i * (H / 90)</code></li>
+<li><code>E[returns_i] = cap_i * R_{z(i)}(t) * 0.11 * a_i * (H / 90)</code></li>
+</ul>
+<p>where:</p>
+<ul>
+<li><code>cap_i</code> is station capacity</li>
+<li><code>H</code> is the active forecast horizon in minutes</li>
+</ul>
+<p>The projected station state becomes:</p>
+<ul>
+<li><code>b_i^proj = max(b_i^live - E[pickups_i] + E[returns_i], 0)</code></li>
+<li><code>d_i^proj = max(d_i^live + E[pickups_i] - E[returns_i], 0)</code></li>
+</ul>
+<p>Projected shortage variables are then computed as:</p>
+<ul>
+<li><code>short_i^bike = max(0.22 * cap_i - b_i^proj, 0)</code></li>
+<li><code>short_i^dock = max(0.18 * cap_i - d_i^proj, 0)</code></li>
+</ul>
+<p>This is the critical connection between forecasting and decision-making. The forecast is not only visualized for the user. It becomes a numerical input to source protection, target prioritization, candidate scoring, and optimizer stopping.</p>
+<h4>2.3.2 Adaptive horizon</h4>
+<p>The system uses a 90-minute forecast horizon during most operating periods and a 240-minute horizon during overnight low-demand periods. This matters because a quiet overnight 90-minute slice can be misleadingly flat. Expanding the horizon reduces overreaction and gives the planner a more useful preview of where imbalance is developing.</p>
+<h3>2.4 Neo4j Context Graph</h3>
+<p>Neo4j is used as both a working context layer and a decision-memory layer.</p>
+<p>Before a recommendation is made, the system writes live context into the graph:</p>
+<ul>
+<li>stations</li>
+<li>zones</li>
+<li>network snapshot</li>
+<li>weather snapshot</li>
+<li>traffic snapshot and traffic events</li>
+<li>time context</li>
+<li>station forecasts</li>
+<li>parsed request intent when the prompt path is active</li>
+</ul>
+<p>The graph is then queried to generate plausible donor-target candidate pairs. This is important. Neo4j is not only a logging system after the fact. It is part of the live decision loop.</p>
+<p>After a prompt-driven decision is made, the graph stores:</p>
+<ul>
+<li>the decision</li>
+<li>move options</li>
+<li>selected plan</li>
+<li>plan steps</li>
+<li>parsed intent</li>
+<li>priority profile</li>
+<li>scenario constraints</li>
+<li>optimization run</li>
+<li>binding constraints</li>
+<li>marginal stopping decision</li>
+</ul>
+<p>Another design choice that matters academically is readability. Nodes are written with <code>name</code>, <code>title</code>, and <code>summary</code> fields so that Neo4j Browser presents a graph a human can inspect rather than a graph of anonymous IDs and weight values.</p>
+<h3>2.5 Candidate Generation and Scoring</h3>
+<p>Once the live state and forecasts exist in Neo4j, the backend queries the graph for plausible source-target pairs. These graph-derived candidates are then scored in Python.</p>
+<p>At a high level, each candidate move <code>i</code> receives a value estimate of the form:</p>
+<ul>
+<li><code>score_i = relief_i + forecast_i + practicality_i - distance_i - traffic_i - complexity_i</code></li>
+</ul>
+<p>The implementation does not store this as one symbolic closed-form expression because several terms are assembled through intermediate feasibility checks and operational rules. However, the meaning is clear:</p>
+<ul>
+<li><strong>relief terms</strong> reward moves that reduce severe shortage or dock pressure</li>
+<li><strong>forecast terms</strong> reward moves that protect stations likely to deteriorate over the active horizon</li>
+<li><strong>practicality terms</strong> reward moves that stay local and operationally sensible</li>
+<li><strong>distance and traffic terms</strong> penalize costly execution</li>
+<li><strong>complexity terms</strong> discourage unnecessary extra steps</li>
+</ul>
+<p>The output of this stage is an optimizer-ready candidate list with:</p>
+<ul>
+<li>desired move size</li>
+<li>feasible upper bound</li>
+<li>minimum useful move size</li>
+<li>per-bike unit value</li>
+</ul>
+<h3>2.6 MILP Optimization Model</h3>
+<p>The project uses a mixed-integer linear program solved with <code>scipy.optimize.milp</code>.</p>
+<p>Let:</p>
+<ul>
+<li><code>I</code> be the set of feasible candidate moves</li>
+<li><code>K = {1, ..., K_max}</code> be the set of plan slots</li>
+<li><code>G</code> be the set of donor stations</li>
+<li><code>T</code> be the set of target stations</li>
+</ul>
+<p>Parameters:</p>
+<ul>
+<li><code>v_i</code> = per-bike value of candidate move <code>i</code></li>
+<li><code>U_i</code> = maximum feasible bikes on move <code>i</code></li>
+<li><code>L_i</code> = minimum useful bikes on move <code>i</code> if selected</li>
+<li><code>c_k</code> = complexity penalty for using slot <code>k</code></li>
+<li><code>A_g</code> = maximum bikes donor station <code>g</code> can safely give</li>
+<li><code>B_t</code> = maximum bikes target station <code>t</code> can safely absorb</li>
+</ul>
+<p>Decision variables:</p>
+<ul>
+<li><code>x_i</code> = integer number of bikes moved on candidate <code>i</code></li>
+<li><code>y_{i,k}</code> = binary variable equal to 1 if move <code>i</code> occupies slot <code>k</code></li>
+</ul>
+<p>The model solves:</p>
+<p><code>min  sum_(i in I) (-v_i * x_i) + sum_(i in I) sum_(k in K) c_k * y_{i,k}</code></p>
+<p>Equivalently, it maximizes total operational value minus plan-complexity cost.</p>
+<h4>2.6.1 Core constraints</h4>
+<p><strong>Selection consistency</strong></p>
+<ul>
+<li><code>x_i &lt;= U_i * sum_k y_{i,k}</code></li>
+<li><code>x_i &gt;= L_i * sum_k y_{i,k}</code></li>
+<li><code>sum_k y_{i,k} &lt;= 1</code></li>
+</ul>
+<p>These ensure that a move only carries bikes if it is selected, and that selected moves carry at least a useful amount of bikes.</p>
+<p><strong>Source reserve</strong></p>
+<p>For each donor station <code>g</code>:</p>
+<ul>
+<li><code>sum_(i from g) x_i &lt;= A_g</code></li>
+</ul>
+<p>This protects donor stations from being overdrawn.</p>
+<p><strong>Target absorption</strong></p>
+<p>For each target station <code>t</code>:</p>
+<ul>
+<li><code>sum_(i to t) x_i &lt;= B_t</code></li>
+</ul>
+<p>This prevents moves that a target station cannot absorb safely.</p>
+<p><strong>At most one move per target</strong></p>
+<p>For each target station <code>t</code>:</p>
+<ul>
+<li><code>sum_(i to t) sum_k y_{i,k} &lt;= 1</code></li>
+</ul>
+<p>This prevents redundant overlapping moves toward the same target.</p>
+<p><strong>Optional source reuse restriction</strong></p>
+<p>When requested:</p>
+<ul>
+<li><code>sum_(i from g) sum_k y_{i,k} &lt;= 1</code></li>
+</ul>
+<p>This is activated when the parsed request or scenario constraints require avoiding repeated use of the same donor.</p>
+<p><strong>Contiguous slot usage</strong></p>
+<p>For <code>k = 1, ..., K_max - 1</code>:</p>
+<ul>
+<li><code>sum_i y_{i,k+1} &lt;= sum_i y_{i,k}</code></li>
+</ul>
+<p>This ensures that if slot 2 is used, slot 1 is already used, preventing disjoint empty steps.</p>
+<p><strong>At most one move per slot</strong></p>
+<p>For each slot <code>k</code>:</p>
+<ul>
+<li><code>sum_i y_{i,k} &lt;= 1</code></li>
+</ul>
+<p>This means a selected plan is a sequence of concrete steps rather than a bag of simultaneous moves.</p>
+<h4>2.6.2 Why the optimizer is meaningful</h4>
+<p>The important point is not only that a MILP exists, but that it solves the correct decision shape. The planner is not choosing a single best edge independently. It is choosing a <strong>portfolio of compatible moves</strong> under donor and target coupling constraints. This is exactly why optimization is more appropriate here than a pure ranked list.</p>
+<p>The slot-cost term also matters. It gives the optimizer a reason to stop naturally when additional steps no longer justify their complexity. This is how the system decides whether the right answer is zero moves, one move, or several moves.</p>
+<h4>2.6.3 Sequential feasibility pass and fallback</h4>
+<p>After the MILP returns a solution, the backend performs a sequential feasibility pass. Residual station state is updated after each chosen step, and the selected plan is checked again as an actual sequence. This is useful because a plan that is feasible in aggregate may become weaker once earlier steps consume donor or target capacity.</p>
+<p>If the MILP solver fails or returns an unusable result, the backend falls back to a smaller deterministic search planner. This improves robustness for live demo operation.</p>
+<h3>2.7 LLM and Explanation Layer</h3>
+<p>The LLM is used deliberately and narrowly.</p>
+<p><strong>At the start of the prompt path</strong></p>
+<p>The model parses the operator's natural-language request into structured intent. This can include:</p>
+<ul>
+<li>request type</li>
+<li>whether a ranked plan is desired</li>
+<li>whether same-zone moves are preferred</li>
+<li>whether source reuse should be avoided</li>
+<li>whether a move-size cap exists</li>
+</ul>
+<p><strong>At the end of the decision path</strong></p>
+<p>The model explains the already selected plan and the supporting context.</p>
+<p><strong>In the Recommended Moves feed</strong></p>
+<p>Qwen produces a short side-panel explanation called <strong>Mr. Know It All</strong>, which explains why the current live shortlist matters and why the optimizer stopped where it did.</p>
+<p>This design avoids using the LLM as an opaque decision engine. The LLM interprets and explains; the deterministic middle layers decide.</p>
+<h2>3. Results and Analysis</h2>
+<p>Unlike a static benchmark project, this DSS runs on live data, so exact station names and plan scores change over time. For that reason, the most defensible evaluation is structural and operational rather than tied to one frozen output table. This section therefore evaluates what the implemented system demonstrably does and why that matters.</p>
+<h3>3.1 What the System Currently Demonstrates</h3>
+<p>The implemented system can already do the following:</p>
+<ol>
+<li>pull the live Citi Bike station snapshot</li>
+<li>compute station-level service pressure features</li>
+<li>build a New York-local time context</li>
+<li>forecast short-horizon demand using LightGBM plus station adjustment</li>
+<li>sync live state and forecast context into Neo4j</li>
+<li>query graph-derived donor-target pairs</li>
+<li>score those candidates using shortage, forecast, distance, traffic, and source-protection logic</li>
+<li>choose monitor, one move, or a coordinated plan through MILP optimization</li>
+<li>explain the result through a local Qwen model</li>
+<li>persist a full prompt-driven decision trace into Neo4j</li>
+</ol>
+<p>From an MSE 433 perspective, that is a strong integrated workflow. The project is not just a predictor, not just a dashboard, and not just a graph visualization. It is a full DSS pipeline.</p>
+<h3>3.2 Technical Interpretation of the Decision Logic</h3>
+<p>Several design features make the system technically stronger than a simple heuristic recommender.</p>
+<p><strong>First, it is forecast-aware rather than snapshot-only.</strong><br />
+A purely reactive system would move bikes based only on current stockout conditions. This project instead uses projected shortage and source protection over the active horizon. That means a station can be protected before it visibly fails, and a donor can be preserved if it is likely to drain soon.</p>
+<p><strong>Second, it is graph-centered rather than table-centered.</strong><br />
+The graph explicitly connects stations, zones, snapshots, forecasts, intent, rules, and plan steps. Neo4j is used to generate candidate move corridors before optimization, not just to store the answer.</p>
+<p><strong>Third, it is portfolio-based rather than edge-based.</strong><br />
+Ranking candidate moves is not enough because moves interact. Two individually strong moves may compete for the same donor or the same target. The MILP handles those couplings directly.</p>
+<p><strong>Fourth, it is explainable.</strong><br />
+The project stores the optimizer rationale, marginal next-move value, binding constraints, and stopping factors. That is a meaningful improvement over a black-box recommendation that simply outputs one corridor.</p>
+<h3>3.3 Depth Relative to Simpler Baselines</h3>
+<p>A simpler project could have taken one of several easier routes:</p>
+<ul>
+<li>rule-based only: recommend the nearest surplus station to the biggest shortage</li>
+<li>ML only: forecast demand without a prescriptive planning layer</li>
+<li>graph only: visualize station relationships without optimization</li>
+<li>LLM only: ask a model to pick a move from text and context</li>
+</ul>
+<p>This project is stronger than those baselines because it integrates all of the relevant layers in sequence. The recommendation is not just descriptive, predictive, or generative. It is prescriptive.</p>
+<h3>3.4 Validation and Reproducibility</h3>
+<p>The strongest reproducible outputs are:</p>
+<ul>
+<li>the application workflow</li>
+<li>the live figure types</li>
+<li>the graph trace structure</li>
+<li>the forecasting logic</li>
+<li>the optimization logic</li>
+</ul>
+<p>The weakest reproducible element is exact station-specific output, because the app uses live Citi Bike, weather, and traffic data. This is not a flaw, but it should be stated clearly. In a professor-facing report, reproducibility claims should be made at the systems level, not at the level of one exact live recommendation.</p>
+<p>If this project were extended beyond the course, the next validation step would be an offline historical backtest comparing:</p>
+<ul>
+<li>snapshot-only heuristic</li>
+<li>forecast-aware heuristic</li>
+<li>MILP portfolio planner</li>
+</ul>
+<p>using service-level outcomes such as avoided stockouts, avoided dock-outs, and travel cost.</p>
+<h2>4. Recommendations and Implementation</h2>
+<h3>4.1 Operational Recommendations</h3>
+<p>The project supports three classes of operational recommendation:</p>
+<p><strong>Monitor</strong></p>
+<p>If no candidate portfolio clears the optimizer's threshold, the correct recommendation is to do nothing. This matters because many live dashboards over-prescribe action.</p>
+<p><strong>Single high-value move</strong></p>
+<p>If one corridor dominates after considering shortage relief, source reserve, and traffic cost, the system recommends one move and records why further moves were not justified.</p>
+<p><strong>Coordinated plan</strong></p>
+<p>If multiple corridors provide meaningful marginal value without conflicting with donor and target constraints, the system returns a multi-step plan.</p>
+<p>From an implementation perspective, the most practical recommendation for a mobility team is to use the Recommended Moves feed as the hourly scanning surface and the prompt path when a planner wants a deeper one-off decision trace.</p>
+<h3>4.2 Implementation Guidance</h3>
+<p>The current system is best deployed as a planning aid rather than an autonomous execution engine.</p>
+<p>A practical workflow is:</p>
+<ol>
+<li>monitor the live Control Room map for network pressure</li>
+<li>use the Recommended Moves tab to see the current highest-value plan and shortlist</li>
+<li>read Mr. Know It All for a quick explanation of why the plan stopped where it did</li>
+<li>use the prompt path when a planner wants a more explicit scenario-driven recommendation</li>
+<li>inspect the resulting Neo4j trace for auditability</li>
+</ol>
+<p>This division of labor is useful because the system can stay conversational and readable at the UI layer while remaining disciplined and auditable at the backend layer.</p>
+<h3>4.3 Stakeholder Impact</h3>
+<p>The project is designed for operators, not only for technical users. Its likely practical value is:</p>
+<ul>
+<li>earlier identification of bike-short stations</li>
+<li>better protection of donor stations</li>
+<li>fewer wasteful low-value moves</li>
+<li>more explainable operational decisions</li>
+<li>a reusable graph trace for post-hoc inspection and demonstration</li>
+</ul>
+<p>I intentionally avoid claiming a quantified cost reduction or service-level improvement because that would require a historical evaluation study that is not yet part of the implemented prototype.</p>
+<h2>5. Limitations and Future Work</h2>
+<p>The main limitations are as follows:</p>
+<ul>
+<li>The LightGBM layer is zone-level with station adjustment, not fully station-native.</li>
+<li>Traffic is modeled using event-based corridor penalties rather than exact travel-time routing.</li>
+<li>The optimization model selects move portfolios but does not solve full fleet routing or dispatch sequencing.</li>
+<li>Similar-decision retrieval is simpler than a full semantic retrieval system.</li>
+<li>Empirical validation is weaker than the architecture and modeling work.</li>
+</ul>
+<p>These limitations point directly to future work:</p>
+<ul>
+<li>train a station-native forecast model from raw trip history</li>
+<li>incorporate richer travel-time and route data</li>
+<li>extend the MILP into a vehicle-routing or fleet-assignment model</li>
+<li>run a historical benchmark comparing against simpler baselines</li>
+<li>expand Neo4j retrieval with semantic or hybrid graph-plus-vector memory</li>
+</ul>
+<h2>6. Course Integration and Knowledge Applied</h2>
+<p>This project also reflects knowledge built across multiple Management Engineering courses rather than coming from a single technical area.</p>
+<p>The strongest connection is to <strong>MSE 436 Decision Support Systems</strong>, because the project is fundamentally a DSS: it observes a live operating environment, transforms that context into structured decision inputs, produces a recommendation, and explains the result in a way that a human operator can inspect. That course influence is visible in the overall architecture, the separation between analysis and action, and the emphasis on decision traceability rather than black-box output.</p>
+<p>The optimization layer draws most directly from <strong>MSE 332 Fundamentals of Optimization</strong> and <strong>MSCI 331 Intro Optimization</strong>. Those courses show up in how the rebalance problem was framed as a constrained decision model rather than a simple ranking problem. The use of a mixed-integer formulation, decision variables, feasibility constraints, and natural plan-size selection all reflect that optimization background.</p>
+<p>The forecasting layer is most clearly connected to <strong>MSE 546 Advanced Machine Learning</strong> and <strong>MSCI 446 Introduction to Machine Learning</strong>. Those courses contributed to the project's predictive modeling logic, feature construction, model choice, and the idea that forecasts should feed a downstream prescriptive layer rather than exist as standalone outputs. Even though the current forecaster is intentionally lightweight, the way it is integrated into the decision loop reflects machine learning knowledge applied in an operations context.</p>
+<p>The graph and backend data model connect strongly to <strong>MSCI 245 Databases &amp; Software Design</strong>. That course influence appears in the Neo4j schema design, the way stations, zones, forecasts, plans, and constraints are related, and the effort to make the stored graph human-readable and queryable rather than just a persistence layer. The broader application structure also reflects <strong>MSCI 342 Principles of Software Engineering</strong>, especially in the separation of concerns across API, services, forecasting, graph logic, and UI.</p>
+<p>The operator-facing dashboard and explanation layer also connect well to <strong>MSE 543 Analytics &amp; User Experience</strong> and <strong>MSE 343 Human-Computer Interaction</strong>. The project is not only trying to compute a good answer; it is also trying to communicate that answer clearly through the Streamlit interface, the Recommended Moves feed, the Neo4j trace view, and the "Mr. Know It All" explanation panel.</p>
+<p>Finally, the project is also informed by <strong>MSE 452 Decision Making Under Uncertainty</strong>, <strong>MSCI 431 Stochastic Models &amp; Methods</strong>, and even <strong>MSE 434 Supply Chain Management</strong>. The rebalance problem is inherently uncertain, time-varying, and logistical. In that sense, the project can be viewed as a short-horizon urban resource-allocation problem where uncertain demand, constrained movement, and operational tradeoffs all matter simultaneously.</p>
+<p>Overall, this project is best understood as an integration of decision support systems, optimization, machine learning, databases, software design, and user-facing analytics. That cross-course integration is one of the main reasons it fits well within the goals of MSE 433.</p>
+<h2>7. Conclusion</h2>
+<p>This project demonstrates how a bike-share rebalancing problem can be framed as a real decision support system rather than as a single prediction task or a chatbot demo. By combining live Citi Bike data, time-aware LightGBM forecasting, a Neo4j context graph, graph-derived candidate generation, mixed-integer optimization, and a local Qwen explanation layer, the system produces recommendations that are operationally meaningful and structurally explainable.</p>
+<p>The strongest contribution is not any single component in isolation. It is the way the components interact. The forecast informs the graph, the graph informs candidate generation, the scoring layer informs the optimizer, the optimizer determines natural plan size, and the LLM explains the result without directly making the operational decision. That architecture is what makes the project appropriate for MSE 433: it demonstrates analytics, decision modeling, systems integration, and human-facing explanation inside one coherent workflow.</p>
+<h2>Appendix A: Main Implementation Files</h2>
+<ul>
+<li><code>app.py</code></li>
+<li><code>streamlit_app.py</code></li>
+<li><code>Config/llm.py</code></li>
+<li><code>services/orchestration.py</code></li>
+<li><code>services/demand_model.py</code></li>
+<li><code>services/mobility_data.py</code></li>
+<li><code>services/graph.py</code></li>
+<li><code>scripts/train_demand_model.py</code></li>
+</ul>
+<h2>Appendix B: Suggested Figures for Submission</h2>
+<ol>
+<li>System architecture figure showing prompt path and Recommended Moves feed merging into the shared planning core</li>
+<li>Recommended Moves figure showing the highest-value plan, worthwhile alternatives, Mr. Know It All, and the live move map</li>
+<li>Neo4j trace figure showing one decision subgraph with intent, forecasts, optimizer trace, and selected plan</li>
+<li>Forecast figure showing zone demand preview or station demand outlook</li>
+</ol>
+  </div>
+</body>
+</html>
